@@ -1,0 +1,816 @@
+--[[
+    VENA v2.5 - Optimized & Team Check Fix
+    - Reliable team check using Team and TeamColor.
+    - Aimbot lock-on (hold RMB, overrides mouse).
+    - Chams ESP with target part visibility updates every 0.2s, distance culling.
+    - Performance optimizations: cached visibility, skip distant raycasts.
+    - Clean glassmorphism GUI, Insert key toggle, minimize/close.
+]]
+
+-- Services
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
+local Camera = workspace.CurrentCamera
+local LocalPlayer = Players.LocalPlayer
+local TweenService = game:GetService("TweenService")
+
+-- Settings
+local Settings = {
+    AimbotEnabled = false,
+    TargetPart = "Head",
+    TeamCheck = true,
+    ESPEnabled = false,
+    ESPVisibleColor = Color3.fromRGB(0, 255, 50),
+    ESPHiddenColor = Color3.fromRGB(255, 0, 0),
+    ESPOutlineColor = Color3.fromRGB(255, 255, 255)
+}
+
+-- ESP visibility cache
+local visibilityCache = {}
+-- Highlight storage
+local ESPHighlights = {}
+
+-- Helper: find target part with aliases (supports R6/R15)
+local function findTargetPart(character, targetName)
+    local part = character:FindFirstChild(targetName)
+    if part then return part end
+    local aliases = {
+        ["Left Arm"] = {"Left Arm", "LeftUpperArm", "LeftHand"},
+        ["Right Arm"] = {"Right Arm", "RightUpperArm", "RightHand"},
+        ["Left Leg"] = {"Left Leg", "LeftUpperLeg", "LeftFoot"},
+        ["Right Leg"] = {"Right Leg", "RightUpperLeg", "RightFoot"},
+    }
+    if aliases[targetName] then
+        for _, alias in ipairs(aliases[targetName]) do
+            local p = character:FindFirstChild(alias)
+            if p then return p end
+        end
+    end
+    for _, child in ipairs(character:GetChildren()) do
+        if child:IsA("BasePart") and string.lower(child.Name):find(string.lower(targetName)) then
+            return child
+        end
+    end
+    return nil
+end
+
+-- Utility: modern color slider (unchanged)
+local function createColorSlider(parent, name, initialColor, callback)
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(1, -20, 0, 80)
+    frame.BackgroundTransparency = 1
+    frame.BorderSizePixel = 0
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, 0, 0, 18)
+    title.Position = UDim2.new(0, 0, 0, 2)
+    title.BackgroundTransparency = 1
+    title.Text = name
+    title.TextColor3 = Color3.fromRGB(230, 230, 255)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 13
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = frame
+
+    local preview = Instance.new("Frame")
+    preview.Size = UDim2.new(0, 30, 0, 30)
+    preview.Position = UDim2.new(1, -35, 0, 0)
+    preview.BackgroundColor3 = initialColor
+    preview.BorderSizePixel = 0
+    Instance.new("UICorner", preview).CornerRadius = UDim.new(0, 6)
+    Instance.new("UIStroke", preview).Thickness = 1
+    preview.Parent = frame
+
+    local r,g,b = math.floor(initialColor.R*255), math.floor(initialColor.G*255), math.floor(initialColor.B*255)
+
+    local function update()
+        local col = Color3.fromRGB(r,g,b)
+        preview.BackgroundColor3 = col
+        callback(col)
+    end
+
+    local sliders = {"R","G","B"}
+    local vals = {r,g,b}
+    for i, letter in ipairs(sliders) do
+        local sliderFrame = Instance.new("Frame")
+        sliderFrame.Size = UDim2.new(1, -40, 0, 14)
+        sliderFrame.Position = UDim2.new(0, 35, 0, 24 + (i-1)*18)
+        sliderFrame.BackgroundTransparency = 1
+        sliderFrame.Parent = frame
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(0, 16, 1, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = letter
+        lbl.TextColor3 = Color3.fromRGB(200,200,200)
+        lbl.Font = Enum.Font.Gotham
+        lbl.TextSize = 12
+        lbl.Parent = sliderFrame
+
+        local track = Instance.new("Frame")
+        track.Size = UDim2.new(1, -20, 0, 6)
+        track.Position = UDim2.new(0, 20, 0.5, -3)
+        track.BackgroundColor3 = Color3.fromRGB(30,30,35)
+        track.BorderSizePixel = 0
+        Instance.new("UICorner", track).CornerRadius = UDim.new(1,0)
+        track.Parent = sliderFrame
+
+        local fill = Instance.new("Frame")
+        fill.Size = UDim2.new(vals[i]/255, 0, 1, 0)
+        fill.BackgroundColor3 = Color3.fromRGB(140, 20, 255)
+        fill.BorderSizePixel = 0
+        Instance.new("UICorner", fill).CornerRadius = UDim.new(1,0)
+        fill.Parent = track
+
+        local knob = Instance.new("TextButton")
+        knob.Size = UDim2.new(0, 12, 0, 12)
+        knob.Position = UDim2.new(vals[i]/255, -6, 0.5, -6)
+        knob.BackgroundColor3 = Color3.fromRGB(255,255,255)
+        knob.BorderSizePixel = 0
+        knob.Text = ""
+        Instance.new("UICorner", knob).CornerRadius = UDim.new(1,0)
+        knob.Parent = track
+
+        local dragging = false
+        knob.MouseButton1Down:Connect(function()
+            dragging = true
+        end)
+        UserInputService.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+        end)
+        UserInputService.InputChanged:Connect(function(input)
+            if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+                local mousePos = UserInputService:GetMouseLocation()
+                local absPos = track.AbsolutePosition
+                local sizeX = track.AbsoluteSize.X
+                local rel = math.clamp((mousePos.X - absPos.X) / sizeX, 0, 1)
+                local val = math.floor(rel * 255 + 0.5)
+                vals[i] = val
+                knob.Position = UDim2.new(rel, -6, 0.5, -6)
+                fill.Size = UDim2.new(rel, 0, 1, 0)
+                r,g,b = vals[1],vals[2],vals[3]
+                update()
+            end
+        end)
+    end
+    return frame
+end
+
+-- ========== GUI Construction ==========
+local VenaGui = Instance.new("ScreenGui")
+VenaGui.Name = "VenaMenu_v2"
+VenaGui.ResetOnSpawn = false
+VenaGui.Parent = game.CoreGui
+
+local MainContainer = Instance.new("Frame")
+MainContainer.Size = UDim2.new(0, 380, 0, 550)
+MainContainer.Position = UDim2.new(0.5, -190, 0.5, -275)
+MainContainer.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+MainContainer.BackgroundTransparency = 0.2
+MainContainer.BorderSizePixel = 0
+Instance.new("UICorner", MainContainer).CornerRadius = UDim.new(0, 14)
+Instance.new("UIStroke", MainContainer).Thickness = 1.5
+MainContainer.Parent = VenaGui
+
+local glow = Instance.new("Frame")
+glow.Size = UDim2.new(1, 8, 1, 8)
+glow.Position = UDim2.new(0, -4, 0, -4)
+glow.BackgroundTransparency = 1
+glow.BorderSizePixel = 0
+Instance.new("UICorner", glow).CornerRadius = UDim.new(0, 16)
+Instance.new("UIGradient", glow).Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, Color3.fromRGB(160, 50, 255)),
+    ColorSequenceKeypoint.new(0.5, Color3.fromRGB(80, 0, 200)),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(160, 50, 255))
+})
+glow.Parent = MainContainer
+
+local TitleBar = Instance.new("Frame")
+TitleBar.Size = UDim2.new(1, 0, 0, 44)
+TitleBar.BackgroundColor3 = Color3.fromRGB(30, 30, 38)
+TitleBar.BackgroundTransparency = 0.3
+TitleBar.BorderSizePixel = 0
+Instance.new("UICorner", TitleBar).CornerRadius = UDim.new(0, 14)
+Instance.new("UIGradient", TitleBar).Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, Color3.fromRGB(140, 30, 255)),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(70, 10, 180))
+})
+TitleBar.Parent = MainContainer
+
+local TitleLabel = Instance.new("TextLabel")
+TitleLabel.Size = UDim2.new(1, -120, 1, 0)
+TitleLabel.Position = UDim2.new(0, 20, 0, 0)
+TitleLabel.BackgroundTransparency = 1
+TitleLabel.Text = "VENA"
+TitleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+TitleLabel.Font = Enum.Font.GothamBlack
+TitleLabel.TextSize = 24
+TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+TitleLabel.Parent = TitleBar
+
+local function styleControlButton(button, defaultColor, hoverColor)
+    button.BackgroundColor3 = defaultColor
+    button.BorderSizePixel = 0
+    button.TextColor3 = Color3.fromRGB(255,255,255)
+    button.Font = Enum.Font.GothamBold
+    button.TextSize = 18
+    Instance.new("UICorner", button).CornerRadius = UDim.new(1,0)
+    Instance.new("UIStroke", button).Thickness = 1
+    button.MouseEnter:Connect(function()
+        TweenService:Create(button, TweenInfo.new(0.15), {BackgroundColor3 = hoverColor}):Play()
+    end)
+    button.MouseLeave:Connect(function()
+        TweenService:Create(button, TweenInfo.new(0.15), {BackgroundColor3 = defaultColor}):Play()
+    end)
+end
+
+local MinimizeBtn = Instance.new("TextButton")
+MinimizeBtn.Size = UDim2.new(0, 30, 0, 30)
+MinimizeBtn.Position = UDim2.new(1, -75, 0.5, -15)
+MinimizeBtn.Text = "—"
+styleControlButton(MinimizeBtn, Color3.fromRGB(180, 60, 255), Color3.fromRGB(210, 100, 255))
+MinimizeBtn.Parent = TitleBar
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 30, 0, 30)
+CloseBtn.Position = UDim2.new(1, -35, 0.5, -15)
+CloseBtn.Text = "✕"
+styleControlButton(CloseBtn, Color3.fromRGB(255, 50, 50), Color3.fromRGB(255, 100, 100))
+CloseBtn.Parent = TitleBar
+CloseBtn.MouseButton1Click:Connect(function() VenaGui:Destroy() end)
+
+local TabContainer = Instance.new("Frame")
+TabContainer.Size = UDim2.new(1, -20, 0, 38)
+TabContainer.Position = UDim2.new(0, 10, 0, 54)
+TabContainer.BackgroundColor3 = Color3.fromRGB(40, 40, 50)
+TabContainer.BackgroundTransparency = 0.4
+TabContainer.BorderSizePixel = 0
+Instance.new("UICorner", TabContainer).CornerRadius = UDim.new(0, 8)
+TabContainer.Parent = MainContainer
+
+local AimTabBtn = Instance.new("TextButton")
+AimTabBtn.Size = UDim2.new(0.5, -4, 1, -6)
+AimTabBtn.Position = UDim2.new(0, 4, 0, 3)
+AimTabBtn.BackgroundColor3 = Color3.fromRGB(130, 20, 255)
+AimTabBtn.BorderSizePixel = 0
+AimTabBtn.Text = "🎯 Aim"
+AimTabBtn.TextColor3 = Color3.fromRGB(255,255,255)
+AimTabBtn.Font = Enum.Font.GothamBold
+AimTabBtn.TextSize = 14
+Instance.new("UICorner", AimTabBtn).CornerRadius = UDim.new(0, 6)
+AimTabBtn.Parent = TabContainer
+
+local VisualTabBtn = Instance.new("TextButton")
+VisualTabBtn.Size = UDim2.new(0.5, -4, 1, -6)
+VisualTabBtn.Position = UDim2.new(0.5, 0, 0, 3)
+VisualTabBtn.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
+VisualTabBtn.BorderSizePixel = 0
+VisualTabBtn.Text = "👁️ Visual"
+VisualTabBtn.TextColor3 = Color3.fromRGB(200,200,200)
+VisualTabBtn.Font = Enum.Font.GothamBold
+VisualTabBtn.TextSize = 14
+Instance.new("UICorner", VisualTabBtn).CornerRadius = UDim.new(0, 6)
+VisualTabBtn.Parent = TabContainer
+
+local ContentFrame = Instance.new("Frame")
+ContentFrame.Size = UDim2.new(1, -20, 1, -112)
+ContentFrame.Position = UDim2.new(0, 10, 0, 102)
+ContentFrame.BackgroundTransparency = 1
+ContentFrame.Parent = MainContainer
+
+-- ===== AIM PAGE =====
+local AimPage = Instance.new("ScrollingFrame")
+AimPage.Size = UDim2.new(1, 0, 1, 0)
+AimPage.BackgroundTransparency = 1
+AimPage.BorderSizePixel = 0
+AimPage.ScrollBarThickness = 3
+AimPage.ScrollBarImageColor3 = Color3.fromRGB(140, 20, 255)
+AimPage.CanvasSize = UDim2.new(0, 0, 0, 300)
+AimPage.Parent = ContentFrame
+
+local AimLayout = Instance.new("UIListLayout")
+AimLayout.Padding = UDim.new(0, 12)
+AimLayout.Parent = AimPage
+
+-- Aimbot toggle
+local AimToggleFrame = Instance.new("Frame")
+AimToggleFrame.Size = UDim2.new(1, 0, 0, 46)
+AimToggleFrame.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
+AimToggleFrame.BackgroundTransparency = 0.3
+AimToggleFrame.BorderSizePixel = 0
+Instance.new("UICorner", AimToggleFrame).CornerRadius = UDim.new(0, 8)
+AimToggleFrame.Parent = AimPage
+
+local AimToggleLabel = Instance.new("TextLabel")
+AimToggleLabel.Size = UDim2.new(0, 150, 1, 0)
+AimToggleLabel.Position = UDim2.new(0, 15, 0, 0)
+AimToggleLabel.BackgroundTransparency = 1
+AimToggleLabel.Text = "Aimbot"
+AimToggleLabel.TextColor3 = Color3.fromRGB(255,255,255)
+AimToggleLabel.Font = Enum.Font.GothamSemibold
+AimToggleLabel.TextSize = 16
+AimToggleLabel.TextXAlignment = Enum.TextXAlignment.Left
+AimToggleLabel.Parent = AimToggleFrame
+
+local AimToggleBtn = Instance.new("TextButton")
+AimToggleBtn.Size = UDim2.new(0, 40, 0, 22)
+AimToggleBtn.Position = UDim2.new(1, -55, 0.5, -11)
+AimToggleBtn.BackgroundColor3 = Color3.fromRGB(80, 80, 90)
+AimToggleBtn.BorderSizePixel = 0
+AimToggleBtn.Text = ""
+Instance.new("UICorner", AimToggleBtn).CornerRadius = UDim.new(1,0)
+AimToggleBtn.Parent = AimToggleFrame
+
+local AimToggleKnob = Instance.new("Frame")
+AimToggleKnob.Size = UDim2.new(0, 18, 0, 18)
+AimToggleKnob.Position = UDim2.new(0, 2, 0.5, -9)
+AimToggleKnob.BackgroundColor3 = Color3.fromRGB(255,255,255)
+AimToggleKnob.BorderSizePixel = 0
+Instance.new("UICorner", AimToggleKnob).CornerRadius = UDim.new(1,0)
+AimToggleKnob.Parent = AimToggleBtn
+
+AimToggleBtn.MouseButton1Click:Connect(function()
+    Settings.AimbotEnabled = not Settings.AimbotEnabled
+    local goal = Settings.AimbotEnabled and Color3.fromRGB(140, 20, 255) or Color3.fromRGB(80,80,90)
+    TweenService:Create(AimToggleBtn, TweenInfo.new(0.2), {BackgroundColor3 = goal}):Play()
+    if Settings.AimbotEnabled then
+        AimToggleKnob:TweenPosition(UDim2.new(1, -20, 0.5, -9), "Out", "Quad", 0.2)
+    else
+        AimToggleKnob:TweenPosition(UDim2.new(0, 2, 0.5, -9), "Out", "Quad", 0.2)
+    end
+end)
+
+-- Target Part dropdown
+local DropdownFrame = Instance.new("Frame")
+DropdownFrame.Size = UDim2.new(1, 0, 0, 46)
+DropdownFrame.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
+DropdownFrame.BackgroundTransparency = 0.3
+DropdownFrame.BorderSizePixel = 0
+Instance.new("UICorner", DropdownFrame).CornerRadius = UDim.new(0, 8)
+DropdownFrame.Parent = AimPage
+
+local DropdownLabel = Instance.new("TextLabel")
+DropdownLabel.Size = UDim2.new(0, 120, 1, 0)
+DropdownLabel.Position = UDim2.new(0, 15, 0, 0)
+DropdownLabel.BackgroundTransparency = 1
+DropdownLabel.Text = "Target Part"
+DropdownLabel.TextColor3 = Color3.fromRGB(255,255,255)
+DropdownLabel.Font = Enum.Font.GothamSemibold
+DropdownLabel.TextSize = 16
+DropdownLabel.TextXAlignment = Enum.TextXAlignment.Left
+DropdownLabel.Parent = DropdownFrame
+
+local SelectedPartLabel = Instance.new("TextLabel")
+SelectedPartLabel.Size = UDim2.new(0, 130, 1, 0)
+SelectedPartLabel.Position = UDim2.new(1, -145, 0, 0)
+SelectedPartLabel.BackgroundTransparency = 1
+SelectedPartLabel.Text = Settings.TargetPart
+SelectedPartLabel.TextColor3 = Color3.fromRGB(220,220,255)
+SelectedPartLabel.Font = Enum.Font.Gotham
+SelectedPartLabel.TextSize = 14
+SelectedPartLabel.TextXAlignment = Enum.TextXAlignment.Right
+SelectedPartLabel.Parent = DropdownFrame
+
+local DropdownBtn = Instance.new("TextButton")
+DropdownBtn.Size = UDim2.new(1, 0, 1, 0)
+DropdownBtn.BackgroundTransparency = 1
+DropdownBtn.Text = ""
+DropdownBtn.Parent = DropdownFrame
+
+local partsList = {"Head", "Torso", "HumanoidRootPart", "Left Arm", "Right Arm", "Left Leg", "Right Leg"}
+local dropdownOpen = false
+local DropdownOptionsFrame = Instance.new("Frame")
+DropdownOptionsFrame.Size = UDim2.new(1, 0, 0, 0)
+DropdownOptionsFrame.Position = UDim2.new(0, 0, 0, 48)
+DropdownOptionsFrame.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+DropdownOptionsFrame.BorderSizePixel = 0
+DropdownOptionsFrame.ClipsDescendants = true
+DropdownOptionsFrame.Visible = false
+Instance.new("UICorner", DropdownOptionsFrame).CornerRadius = UDim.new(0, 8)
+DropdownOptionsFrame.Parent = AimPage
+
+local OptionLayout = Instance.new("UIListLayout")
+OptionLayout.Parent = DropdownOptionsFrame
+
+for _, partName in ipairs(partsList) do
+    local optBtn = Instance.new("TextButton")
+    optBtn.Size = UDim2.new(1, 0, 0, 30)
+    optBtn.BackgroundColor3 = Color3.fromRGB(45,45,55)
+    optBtn.BorderSizePixel = 0
+    optBtn.Text = partName
+    optBtn.TextColor3 = Color3.fromRGB(220,220,220)
+    optBtn.Font = Enum.Font.Gotham
+    optBtn.TextSize = 14
+    optBtn.Parent = DropdownOptionsFrame
+    optBtn.MouseButton1Click:Connect(function()
+        Settings.TargetPart = partName
+        SelectedPartLabel.Text = partName
+        dropdownOpen = false
+        DropdownOptionsFrame.Visible = false
+        DropdownOptionsFrame.Size = UDim2.new(1, 0, 0, 0)
+        visibilityCache = {}
+    end)
+end
+
+DropdownBtn.MouseButton1Click:Connect(function()
+    dropdownOpen = not dropdownOpen
+    if dropdownOpen then
+        DropdownOptionsFrame.Visible = true
+        DropdownOptionsFrame.Size = UDim2.new(1, 0, 0, #partsList * 30)
+    else
+        DropdownOptionsFrame.Visible = false
+        DropdownOptionsFrame.Size = UDim2.new(1, 0, 0, 0)
+    end
+end)
+
+-- Team Check toggle
+local TeamCheckFrame = Instance.new("Frame")
+TeamCheckFrame.Size = UDim2.new(1, 0, 0, 46)
+TeamCheckFrame.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
+TeamCheckFrame.BackgroundTransparency = 0.3
+TeamCheckFrame.BorderSizePixel = 0
+Instance.new("UICorner", TeamCheckFrame).CornerRadius = UDim.new(0, 8)
+TeamCheckFrame.Parent = AimPage
+
+local TeamCheckLabel = Instance.new("TextLabel")
+TeamCheckLabel.Size = UDim2.new(0, 150, 1, 0)
+TeamCheckLabel.Position = UDim2.new(0, 15, 0, 0)
+TeamCheckLabel.BackgroundTransparency = 1
+TeamCheckLabel.Text = "Team Check"
+TeamCheckLabel.TextColor3 = Color3.fromRGB(255,255,255)
+TeamCheckLabel.Font = Enum.Font.GothamSemibold
+TeamCheckLabel.TextSize = 16
+TeamCheckLabel.TextXAlignment = Enum.TextXAlignment.Left
+TeamCheckLabel.Parent = TeamCheckFrame
+
+local TeamCheckBtn = Instance.new("TextButton")
+TeamCheckBtn.Size = UDim2.new(0, 40, 0, 22)
+TeamCheckBtn.Position = UDim2.new(1, -55, 0.5, -11)
+TeamCheckBtn.BackgroundColor3 = Settings.TeamCheck and Color3.fromRGB(140, 20, 255) or Color3.fromRGB(80,80,90)
+TeamCheckBtn.BorderSizePixel = 0
+TeamCheckBtn.Text = ""
+Instance.new("UICorner", TeamCheckBtn).CornerRadius = UDim.new(1,0)
+TeamCheckBtn.Parent = TeamCheckFrame
+
+local TeamCheckKnob = Instance.new("Frame")
+TeamCheckKnob.Size = UDim2.new(0, 18, 0, 18)
+TeamCheckKnob.Position = Settings.TeamCheck and UDim2.new(1, -20, 0.5, -9) or UDim2.new(0, 2, 0.5, -9)
+TeamCheckKnob.BackgroundColor3 = Color3.fromRGB(255,255,255)
+TeamCheckKnob.BorderSizePixel = 0
+Instance.new("UICorner", TeamCheckKnob).CornerRadius = UDim.new(1,0)
+TeamCheckKnob.Parent = TeamCheckBtn
+
+TeamCheckBtn.MouseButton1Click:Connect(function()
+    Settings.TeamCheck = not Settings.TeamCheck
+    local goal = Settings.TeamCheck and Color3.fromRGB(140, 20, 255) or Color3.fromRGB(80,80,90)
+    TweenService:Create(TeamCheckBtn, TweenInfo.new(0.2), {BackgroundColor3 = goal}):Play()
+    if Settings.TeamCheck then
+        TeamCheckKnob:TweenPosition(UDim2.new(1, -20, 0.5, -9), "Out", "Quad", 0.2)
+    else
+        TeamCheckKnob:TweenPosition(UDim2.new(0, 2, 0.5, -9), "Out", "Quad", 0.2)
+    end
+end)
+
+-- ===== VISUAL PAGE =====
+local VisualPage = Instance.new("ScrollingFrame")
+VisualPage.Size = UDim2.new(1, 0, 1, 0)
+VisualPage.BackgroundTransparency = 1
+VisualPage.BorderSizePixel = 0
+VisualPage.ScrollBarThickness = 3
+VisualPage.ScrollBarImageColor3 = Color3.fromRGB(140, 20, 255)
+VisualPage.CanvasSize = UDim2.new(0, 0, 0, 350)
+VisualPage.Visible = false
+VisualPage.Parent = ContentFrame
+
+local VisualLayout = Instance.new("UIListLayout")
+VisualLayout.Padding = UDim.new(0, 12)
+VisualLayout.Parent = VisualPage
+
+-- ESP toggle
+local EspToggleFrame = Instance.new("Frame")
+EspToggleFrame.Size = UDim2.new(1, 0, 0, 46)
+EspToggleFrame.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
+EspToggleFrame.BackgroundTransparency = 0.3
+EspToggleFrame.BorderSizePixel = 0
+Instance.new("UICorner", EspToggleFrame).CornerRadius = UDim.new(0, 8)
+EspToggleFrame.Parent = VisualPage
+
+local EspToggleLabel = Instance.new("TextLabel")
+EspToggleLabel.Size = UDim2.new(0, 150, 1, 0)
+EspToggleLabel.Position = UDim2.new(0, 15, 0, 0)
+EspToggleLabel.BackgroundTransparency = 1
+EspToggleLabel.Text = "ESP (Chams)"
+EspToggleLabel.TextColor3 = Color3.fromRGB(255,255,255)
+EspToggleLabel.Font = Enum.Font.GothamSemibold
+EspToggleLabel.TextSize = 16
+EspToggleLabel.TextXAlignment = Enum.TextXAlignment.Left
+EspToggleLabel.Parent = EspToggleFrame
+
+local EspToggleBtn = Instance.new("TextButton")
+EspToggleBtn.Size = UDim2.new(0, 40, 0, 22)
+EspToggleBtn.Position = UDim2.new(1, -55, 0.5, -11)
+EspToggleBtn.BackgroundColor3 = Color3.fromRGB(80,80,90)
+EspToggleBtn.BorderSizePixel = 0
+EspToggleBtn.Text = ""
+Instance.new("UICorner", EspToggleBtn).CornerRadius = UDim.new(1,0)
+EspToggleBtn.Parent = EspToggleFrame
+
+local EspToggleKnob = Instance.new("Frame")
+EspToggleKnob.Size = UDim2.new(0, 18, 0, 18)
+EspToggleKnob.Position = UDim2.new(0, 2, 0.5, -9)
+EspToggleKnob.BackgroundColor3 = Color3.fromRGB(255,255,255)
+EspToggleKnob.BorderSizePixel = 0
+Instance.new("UICorner", EspToggleKnob).CornerRadius = UDim.new(1,0)
+EspToggleKnob.Parent = EspToggleBtn
+
+EspToggleBtn.MouseButton1Click:Connect(function()
+    Settings.ESPEnabled = not Settings.ESPEnabled
+    local goal = Settings.ESPEnabled and Color3.fromRGB(140, 20, 255) or Color3.fromRGB(80,80,90)
+    TweenService:Create(EspToggleBtn, TweenInfo.new(0.2), {BackgroundColor3 = goal}):Play()
+    if Settings.ESPEnabled then
+        EspToggleKnob:TweenPosition(UDim2.new(1, -20, 0.5, -9), "Out", "Quad", 0.2)
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player ~= LocalPlayer and player.Character then
+                createESPHighlight(player)
+            end
+        end
+    else
+        EspToggleKnob:TweenPosition(UDim2.new(0, 2, 0.5, -9), "Out", "Quad", 0.2)
+        for _, hl in pairs(ESPHighlights) do
+            hl:Destroy()
+        end
+        ESPHighlights = {}
+        visibilityCache = {}
+    end
+end)
+
+local visibleColorPicker = createColorSlider(VisualPage, "Visible Color", Settings.ESPVisibleColor, function(col)
+    Settings.ESPVisibleColor = col
+end)
+visibleColorPicker.Parent = VisualPage
+
+local hiddenColorPicker = createColorSlider(VisualPage, "Hidden Color", Settings.ESPHiddenColor, function(col)
+    Settings.ESPHiddenColor = col
+end)
+hiddenColorPicker.Parent = VisualPage
+
+-- Tab switching
+AimTabBtn.MouseButton1Click:Connect(function()
+    AimPage.Visible = true
+    VisualPage.Visible = false
+    TweenService:Create(AimTabBtn, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(130,20,255)}):Play()
+    TweenService:Create(VisualTabBtn, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(50,50,60)}):Play()
+    AimTabBtn.TextColor3 = Color3.fromRGB(255,255,255)
+    VisualTabBtn.TextColor3 = Color3.fromRGB(200,200,200)
+end)
+
+VisualTabBtn.MouseButton1Click:Connect(function()
+    VisualPage.Visible = true
+    AimPage.Visible = false
+    TweenService:Create(VisualTabBtn, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(130,20,255)}):Play()
+    TweenService:Create(AimTabBtn, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(50,50,60)}):Play()
+    VisualTabBtn.TextColor3 = Color3.fromRGB(255,255,255)
+    AimTabBtn.TextColor3 = Color3.fromRGB(200,200,200)
+end)
+
+-- Minimize / Maximize
+local minimizedIcon = Instance.new("TextButton")
+minimizedIcon.Size = UDim2.new(0, 42, 0, 42)
+minimizedIcon.Position = UDim2.new(0, 12, 0, 12)
+minimizedIcon.BackgroundColor3 = Color3.fromRGB(140,20,255)
+minimizedIcon.BorderSizePixel = 0
+minimizedIcon.Text = "V"
+minimizedIcon.TextColor3 = Color3.fromRGB(255,255,255)
+minimizedIcon.Font = Enum.Font.GothamBlack
+minimizedIcon.TextSize = 20
+minimizedIcon.Visible = false
+Instance.new("UICorner", minimizedIcon).CornerRadius = UDim.new(1,0)
+minimizedIcon.Parent = VenaGui
+
+MinimizeBtn.MouseButton1Click:Connect(function()
+    MainContainer.Visible = false
+    minimizedIcon.Visible = true
+end)
+
+minimizedIcon.MouseButton1Click:Connect(function()
+    MainContainer.Visible = true
+    minimizedIcon.Visible = false
+end)
+
+-- Dragging
+local dragging = false
+local dragStart, startPos
+TitleBar.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging = true
+        dragStart = UserInputService:GetMouseLocation()
+        startPos = MainContainer.Position
+    end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+        local delta = UserInputService:GetMouseLocation() - dragStart
+        MainContainer.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+end)
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+end)
+
+-- Insert key toggle
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    if input.KeyCode == Enum.KeyCode.Insert then
+        VenaGui.Enabled = not VenaGui.Enabled
+    end
+end)
+
+-- ========== TEAM CHECK (Fixed) ==========
+local function isTeammate(player)
+    if not Settings.TeamCheck then return false end
+    local localPlayer = LocalPlayer
+    -- Compare Team instances (works in most games)
+    if localPlayer.Team and player.Team and localPlayer.Team == player.Team then
+        return true
+    end
+    -- Compare team colors (fallback for games using team colors)
+    if localPlayer.TeamColor and player.TeamColor then
+        local localColor = localPlayer.TeamColor.Color
+        local playerColor = player.TeamColor.Color
+        if localColor == playerColor then
+            return true
+        end
+    end
+    return false
+end
+
+-- ========== AIMBOT LOGIC ==========
+local function getClosestTarget()
+    local targets = {}
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and player.Character then
+            if not isTeammate(player) then
+                local part = findTargetPart(player.Character, Settings.TargetPart)
+                if part then
+                    table.insert(targets, part)
+                end
+            end
+        end
+    end
+    if #targets == 0 then return nil end
+    local closest, closestDist = nil, math.huge
+    local screenCenter = Vector2.new(Camera.ViewportSize.X/2, Camera.ViewportSize.Y/2)
+    for _, part in ipairs(targets) do
+        local screenPos, onScreen = Camera:WorldToScreenPoint(part.Position)
+        if onScreen then
+            local dist = (Vector2.new(screenPos.X, screenPos.Y) - screenCenter).Magnitude
+            if dist < closestDist then
+                closestDist = dist
+                closest = part
+            end
+        end
+    end
+    return closest
+end
+
+-- ========== ESP LOGIC (Optimized) ==========
+local MAX_RAYCAST_DISTANCE = 1000
+local VISIBILITY_UPDATE_INTERVAL = 0.2
+
+local function isTargetPartVisible(player)
+    local char = player.Character
+    if not char then return false end
+    local part = findTargetPart(char, Settings.TargetPart)
+    if not part then return false end
+    local camPos = Camera.CFrame.Position
+    local partPos = part.Position
+    local distance = (partPos - camPos).Magnitude
+    if distance > MAX_RAYCAST_DISTANCE then
+        return false
+    end
+    local direction = (partPos - camPos).Unit
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Blacklist
+    rayParams.FilterDescendantsInstances = {LocalPlayer.Character, char}
+    local result = workspace:Raycast(camPos, direction * distance, rayParams)
+    return not result or result.Instance:IsDescendantOf(char)
+end
+
+local function getCachedVisibility(player)
+    local cache = visibilityCache[player]
+    if cache and (tick() - cache.lastCheck) < VISIBILITY_UPDATE_INTERVAL then
+        return cache.visible
+    end
+    local visible = isTargetPartVisible(player)
+    visibilityCache[player] = {visible = visible, lastCheck = tick()}
+    return visible
+end
+
+function createESPHighlight(player)
+    if ESPHighlights[player] or isTeammate(player) then return end
+    local char = player.Character
+    if not char then return end
+    local highlight = Instance.new("Highlight")
+    highlight.Name = "VenaESP"
+    highlight.Adornee = char
+    highlight.FillColor = Settings.ESPVisibleColor
+    highlight.OutlineColor = Settings.ESPOutlineColor
+    highlight.FillTransparency = 0.4
+    highlight.OutlineTransparency = 0
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    highlight.Parent = char
+    ESPHighlights[player] = highlight
+end
+
+function removeESPHighlight(player)
+    if ESPHighlights[player] then
+        ESPHighlights[player]:Destroy()
+        ESPHighlights[player] = nil
+    end
+    visibilityCache[player] = nil
+end
+
+local function updateESP()
+    -- Remove teammates
+    for player, _ in pairs(ESPHighlights) do
+        if isTeammate(player) then
+            removeESPHighlight(player)
+        end
+    end
+    -- Create for non-teammates
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and player.Character and not isTeammate(player) then
+            if not ESPHighlights[player] then
+                createESPHighlight(player)
+            end
+        end
+    end
+    -- Update colors
+    for player, highlight in pairs(ESPHighlights) do
+        if player.Character and player.Character.Parent then
+            local visible = getCachedVisibility(player)
+            highlight.FillColor = visible and Settings.ESPVisibleColor or Settings.ESPHiddenColor
+        else
+            removeESPHighlight(player)
+        end
+    end
+    -- Cleanup disconnected
+    for player, _ in pairs(ESPHighlights) do
+        if not player.Parent then
+            removeESPHighlight(player)
+        end
+    end
+end
+
+-- ========== MAIN LOOP ==========
+RunService.RenderStepped:Connect(function()
+    -- Aimbot
+    if Settings.AimbotEnabled and UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+        local target = getClosestTarget()
+        if target then
+            Camera.CFrame = CFrame.lookAt(Camera.CFrame.Position, target.Position)
+        end
+    end
+    -- ESP
+    if Settings.ESPEnabled then
+        updateESP()
+    end
+end)
+
+-- Player events
+Players.PlayerAdded:Connect(function(player)
+    player.CharacterAdded:Connect(function(char)
+        wait(0.5)
+        if Settings.ESPEnabled then
+            createESPHighlight(player)
+        end
+    end)
+end)
+Players.PlayerRemoving:Connect(function(player)
+    removeESPHighlight(player)
+end)
+
+-- Initial ESP
+if Settings.ESPEnabled then
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and player.Character then
+            createESPHighlight(player)
+        end
+    end
+end
+
+-- Entrance animation
+MainContainer.Size = UDim2.new(0, 380, 0, 0)
+MainContainer.BackgroundTransparency = 1
+TweenService:Create(MainContainer, TweenInfo.new(0.5, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+    Size = UDim2.new(0, 380, 0, 550),
+    BackgroundTransparency = 0.2
+}):Play()
+
+-- Prevent duplicates
+if getgenv().VenaLoaded then
+    if getgenv().VenaGui then getgenv().VenaGui:Destroy() end
+end
+getgenv().VenaGui = VenaGui
+getgenv().VenaLoaded = true
